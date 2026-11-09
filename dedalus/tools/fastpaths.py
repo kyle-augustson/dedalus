@@ -12,6 +12,12 @@ dedalus.cfg, or at runtime with dedalus.tools.fastpaths.ENABLED = False.
                   all m of its block), instead of a Python loop over components and ells.
   dot_operate     DotProduct of two vectors over the same coordinate system: one pass, instead of np.einsum.
   cross_operate   CrossProduct: one pass for all three components, instead of three numexpr calls.
+  swsh_forward / swsh_backward
+                  SWSH colatitude transforms: np.matmul straight into the strided output per m.
+  md_forward / md_backward
+                  Sphere/shell/ball transforms: azimuth FFT with the m permutation folded into the pack/unpack; colatitude
+                  transforms with reusable workspaces; shell radial transforms with one DCT over all components.
+  recombine       Regularity recombination: one pass over all ells.
 """
 
 import numpy as np
@@ -213,4 +219,395 @@ def cross_operate(op, out, right_handed):
         ne.evaluate("data02*data11 - data01*data12", out=out.data[0])
         ne.evaluate("data00*data12 - data02*data10", out=out.data[1])
         ne.evaluate("data01*data10 - data00*data11", out=out.data[2])
+    return True
+
+
+# ---------------------------------------------------------------------------------------------------------
+# SWSH colatitude transforms
+
+def swsh_forward(transform, gdata, cdata):
+    if not ENABLED:
+        return False
+    from ..tools.array import apply_matrix
+    m_matrices = transform._forward_SWSH_matrices
+    Lmax = transform.Lmax
+    for m, mg_slice, mc_slice, ell_slice in transform.m_maps:
+        if abs(m) <= Lmax:
+            M = m_matrices[m]
+            if isinstance(M, np.ndarray):
+                np.matmul(M, gdata[:, mg_slice, :, :], out=cdata[:, mc_slice, ell_slice, :])
+            else:
+                apply_matrix(M, gdata[:, mg_slice, :, :], axis=2, out=cdata[:, mc_slice, ell_slice, :])
+    return True
+
+
+def swsh_backward(transform, cdata, gdata):
+    if not ENABLED:
+        return False
+    from ..tools.array import apply_matrix
+    m_matrices = transform._backward_SWSH_matrices
+    Lmax = transform.Lmax
+    for m, mg_slice, mc_slice, ell_slice in transform.m_maps:
+        if abs(m) > Lmax:
+            gdata[:, mg_slice, :, :] = 0
+        else:
+            M = m_matrices[m]
+            if isinstance(M, np.ndarray):
+                np.matmul(M, cdata[:, mc_slice, ell_slice, :], out=gdata[:, mg_slice, :, :])
+            else:
+                apply_matrix(M, cdata[:, mc_slice, ell_slice, :], axis=2, out=gdata[:, mg_slice, :, :])
+    return True
+
+
+# ---------------------------------------------------------------------------------------------------------
+# Sphere / shell / ball transforms
+
+_ws = {}
+_SPH_TYPES = ('SphereBasis', 'ShellBasis', 'BallBasis')
+
+def _workspace(tag, shape, zero=False):
+    key = (tag, tuple(shape))
+    W = _ws.get(key)
+    if W is None:
+        from ..libraries.fftw import fftw_wrappers as fftw
+        W = _ws[key] = fftw.create_array(tuple(shape), np.float64)   # aligned, zero-initialised
+    elif zero:
+        W.fill(0)
+    return W
+
+
+def _sphere(self):
+    return self if type(self).__name__ == 'SphereBasis' else self.sphere_basis
+
+
+def _fourier_tables(az, plan, Nc, which):
+    key = ('_dfast_ftab', which, Nc, plan.N)
+    tab = az.__dict__.get(key)
+    if tab is None:
+        Kmax, N = plan.Kmax, plan.N
+        if which == 'b':
+            perm = az.backward_coeff_permutation
+            perm = np.arange(Nc) if perm is None else np.asarray(perm)
+            src_cos = np.zeros(Kmax + 1, dtype=np.int64); src_msin = np.zeros(Kmax + 1, dtype=np.int64)
+            for k in range(Kmax + 1):
+                src_cos[k] = perm[2 * k]
+                src_msin[k] = perm[2 * k + 1] if k else 0
+            tab = (src_cos, src_msin)
+        else:
+            perm = az.forward_coeff_permutation
+            perm = np.arange(Nc) if perm is None else np.asarray(perm)
+            rescale = 1 / N
+            src_k = np.zeros(Nc, dtype=np.int64); src_part = np.full(Nc, 2, dtype=np.int64); scale = np.zeros(Nc)
+            for j in range(Nc):
+                q = int(perm[j])
+                k, part = divmod(q, 2)
+                if k == 0 and part == 0:
+                    src_k[j], src_part[j], scale[j] = 0, 0, rescale
+                elif 1 <= k <= Kmax:
+                    src_k[j], src_part[j], scale[j] = k, part, 2 * rescale
+            tab = (src_k, src_part, scale)
+        az.__dict__[key] = tab
+    return tab
+
+
+def _fourier_ok(self, field, gdata, cdata, data_axis):
+    from ..core import transforms
+    sph = _sphere(self)
+    if sph.mmax == 0:
+        return None
+    az = sph.azimuth_basis
+    plan = az.transform_plan(field.dist, gdata.shape[data_axis])
+    if type(plan) is not transforms.FFTWRealFFT:
+        return None
+    if not (gdata.flags.c_contiguous and cdata.flags.c_contiguous):
+        return None
+    return az, plan
+
+
+def _az_forward(self, field, axis, gdata, cdata):
+    data_axis = len(field.tensorsig) + axis
+    r = _fourier_ok(self, field, gdata, cdata, data_axis)
+    if r is None:
+        return False
+    az, plan = r
+    fplan, temp = plan._build_fftw_plan(gdata.shape, data_axis)
+    Nc = cdata.shape[data_axis]
+    src_k, src_part, scale = _fourier_tables(az, plan, Nc, 'f')
+    fplan.forward(gdata, temp)
+    npre = int(np.prod(gdata.shape[:data_axis])); npost = int(np.prod(gdata.shape[data_axis + 1:]))
+    _kern.fourier_unpack(temp.reshape(-1).view(np.float64), cdata.reshape(-1), npre, temp.shape[data_axis], npost, Nc,
+                         src_k, src_part, scale)
+    return True
+
+
+def _az_backward(self, field, axis, cdata, gdata):
+    data_axis = len(field.tensorsig) + axis
+    r = _fourier_ok(self, field, gdata, cdata, data_axis)
+    if r is None:
+        return False
+    az, plan = r
+    fplan, temp = plan._build_fftw_plan(gdata.shape, data_axis)
+    Nc = cdata.shape[data_axis]
+    if 2 * (plan.Kmax + 1) > Nc:
+        return False
+    src_cos, src_msin = _fourier_tables(az, plan, Nc, 'b')
+    npre = int(np.prod(cdata.shape[:data_axis])); npost = int(np.prod(cdata.shape[data_axis + 1:]))
+    _kern.fourier_repack(cdata.reshape(-1), temp.reshape(-1).view(np.float64), npre, Nc, npost, temp.shape[data_axis],
+                         src_cos, src_msin, plan.Kmax, 1.0, 0.5)
+    fplan.backward(temp, gdata)
+    return True
+
+
+def _uncovered_rows(sph, field, n_rows):
+    """Local azimuth rows of the colatitude grid layout not written by the SWSH backward transform."""
+    d = sph.__dict__.setdefault('_dfast_unc', {})
+    rows = d.get((id(field.dist), n_rows))
+    if rows is None:
+        covered = np.zeros(n_rows, dtype=bool)
+        for m, mg_slice, mc_slice, ell_slice in sph.m_maps(field.dist):
+            covered[mg_slice] = True
+        rows = d[(id(field.dist), n_rows)] = np.flatnonzero(~covered)
+    return rows
+
+
+def _colat_backward(self, field, axis, cdata, gdata):
+    sph = _sphere(self)
+    if sph.mmax == 0 or not gdata.flags.c_contiguous:
+        return False
+    rank = len(field.tensorsig)
+    az_axis = rank + axis - 1
+    temp = _workspace('colat_b', gdata.shape)
+    unc = _uncovered_rows(sph, field, gdata.shape[az_axis])
+    if unc.size:
+        idx = [slice(None)] * gdata.ndim; idx[az_axis] = unc
+        temp[tuple(idx)] = 0
+    S = sph.spin_weights(field.tensorsig)
+    for i, s in np.ndenumerate(S):
+        Ntheta = gdata[i].shape[axis]
+        plan = sph.transform_plan(field.dist, Ntheta, s)
+        plan.backward(cdata[i], temp[i], axis)
+    if gdata.shape[az_axis] % 2:
+        gdata.fill(0)
+    sph.backward_spin_recombination(field.tensorsig, axis, temp, gdata)
+    return True
+
+
+def _colat_forward(self, field, axis, gdata, cdata):
+    sph = _sphere(self)
+    if sph.mmax == 0 or not gdata.flags.c_contiguous:
+        return False
+    rank = len(field.tensorsig)
+    az_axis = rank + axis - 1
+    temp = _workspace('colat_f', gdata.shape, zero=bool(gdata.shape[az_axis] % 2))
+    sph.forward_spin_recombination(field.tensorsig, axis, gdata, temp)
+    cdata.fill(0)
+    S = sph.spin_weights(field.tensorsig)
+    for i, s in np.ndenumerate(S):
+        Ntheta = gdata[i].shape[axis]
+        plan = sph.transform_plan(field.dist, Ntheta, s)
+        plan.forward(temp[i], cdata[i], axis)
+    return True
+
+
+def _dct_plan(gshape, axis):
+    key = ('dct', tuple(gshape), axis)
+    P = _ws.get(key)
+    if P is None:
+        from ..libraries.fftw import fftw_wrappers as fftw
+        from ..core import transforms
+        P = _ws[key] = fftw.DiscreteCosineTransform(np.float64, tuple(gshape), axis, flags=['FFTW_' + transforms.GET_FFTW_RIGOR().upper()])
+    return P
+
+
+def _radius_plan(self, field, axis, gdata):
+    from ..core import transforms
+    if type(self).__name__ != 'ShellBasis':
+        return None
+    rb = self.radial_basis
+    data_axis = len(field.tensorsig) + axis
+    plan = rb.transform_plan(field.dist, gdata.shape[data_axis], self.k)
+    if not isinstance(plan, transforms.FFTWFastChebyshevTransform):
+        return None
+    if not gdata.flags.c_contiguous or data_axis != gdata.ndim - 1:
+        return None
+    return rb, plan
+
+
+def _csr32(M):
+    M = M.tocsr()
+    return (np.ascontiguousarray(M.indptr, dtype=np.int32), np.ascontiguousarray(M.indices, dtype=np.int32),
+            np.ascontiguousarray(M.data, dtype=np.float64))
+
+
+_NOCSR = (np.zeros(1, np.int32), np.zeros(1, np.int32), np.zeros(1))
+
+
+def _cheb_params(plan):
+    """Parameters of a FastChebyshevTransform's resize/rescale steps for fast_kernels.cheb_backward/forward, or None
+    for a direction whose method is not one of the two known variants (then the original per-component calls run)."""
+    p = plan.__dict__.get('_fast_cheb')
+    if p is not None:
+        return p
+    from ..core import transforms
+    FCT = transforms.FastChebyshevTransform
+    p = {}
+    fb = getattr(plan.resize_rescale_backward, '__func__', None)
+    if fb is FCT._resize_rescale_backward:
+        p['b'] = (plan.Kmax, plan.backward_rescale_zero, plan.backward_rescale_pos, plan.KN > plan.Kmax, False, False) + _NOCSR
+    elif fb is FCT._resize_rescale_backward_convert:
+        K = plan.Kmax_orig
+        p['b'] = (K, plan.backward_rescale_zero, plan.backward_rescale_pos, plan.KN > K, True, plan.M_orig > plan.N) + _csr32(plan.backward_conversion)
+    else:
+        p['b'] = None
+    ff = getattr(plan.resize_rescale_forward, '__func__', None)
+    if ff is FCT._resize_rescale_forward:
+        p['f'] = (plan.Kmax, plan.forward_rescale_zero, plan.forward_rescale_pos, plan.KM > plan.Kmax, False) + _NOCSR
+    elif ff is FCT._resize_rescale_forward_convert:
+        p['f'] = (plan.Kmax, plan.forward_rescale_zero, plan.forward_rescale_pos, plan.KM > plan.Kmax, True) + _csr32(plan.forward_conversion)
+    else:
+        p['f'] = None
+    plan.__dict__['_fast_cheb'] = p
+    return p
+
+
+_xtmp = [np.zeros(0)]
+
+
+def _radius_forward(self, field, axis, gdata, cdata):
+    r = _radius_plan(self, field, axis, gdata)
+    if r is None or not cdata.flags.c_contiguous:
+        return False
+    rb, plan = r
+    data_axis = len(field.tensorsig) + axis
+    if self.k > 0:
+        gdata *= rb.radial_transform_factor(field.scales[axis], data_axis, -self.k)
+    rb.forward_regularity_recombination(field.tensorsig, axis, gdata, ell_maps=self.ell_maps(field.dist))
+    # one DCT over all components into a workspace; then per-component rescale/convert into cdata
+    # (cdata aliases gdata, which is fully consumed by the DCT first)
+    W = _workspace('rad', gdata.shape)
+    g2 = gdata.reshape(-1, gdata.shape[-1]); W2 = W.reshape(g2.shape)
+    _dct_plan(g2.shape, 1).forward(g2, W2)
+    cp = _cheb_params(plan)['f']
+    if cp is not None and hasattr(_kern, 'cheb_forward'):
+        K, r0, rp, zero_bad, convert, Ap, Aj, Ax = cp
+        Nc = cdata.shape[-1]
+        _kern.cheb_forward(W2.reshape(-1), cdata.reshape(-1), g2.shape[0], g2.shape[1], Nc, K, r0, rp, zero_bad, convert, Nc, Ap, Aj, Ax)
+        return True
+    R = rb.regularity_classes(field.tensorsig)
+    for i, rt in np.ndenumerate(R):
+        plan.resize_rescale_forward(W[i], cdata[i], axis, plan.Kmax)
+    return True
+
+
+def _radius_backward(self, field, axis, cdata, gdata):
+    r = _radius_plan(self, field, axis, gdata)
+    if r is None or not cdata.flags.c_contiguous:
+        return False
+    rb, plan = r
+    data_axis = len(field.tensorsig) + axis
+    # per-component rescale/convert from cdata into a workspace (all reads of cdata happen before gdata is written)
+    W = _workspace('rad', gdata.shape)
+    cp = _cheb_params(plan)['b']
+    if cp is not None and hasattr(_kern, 'cheb_backward'):
+        K, r0, rp, zero_bad, convert, truncate_in, Ap, Aj, Ax = cp
+        Nc, Ng = cdata.shape[-1], gdata.shape[-1]
+        if _xtmp[0].size < Nc:
+            _xtmp[0] = np.zeros(Nc)
+        _kern.cheb_backward(cdata.reshape(-1), W.reshape(-1), cdata.size // Nc, Nc, Ng, K, r0, rp, zero_bad, convert,
+                            truncate_in, Ap, Aj, Ax, _xtmp[0])
+    else:
+        R = rb.regularity_classes(field.tensorsig)
+        for i, rt in np.ndenumerate(R):
+            plan.resize_rescale_backward(cdata[i], W[i], axis, plan.Kmax)
+    W2 = W.reshape(-1, W.shape[-1]); g2 = gdata.reshape(W2.shape)
+    _dct_plan(W2.shape, 1).backward(W2, g2)
+    rb.backward_regularity_recombination(field.tensorsig, axis, gdata, self.ell_maps(field.dist))
+    if self.k > 0:
+        gdata *= rb.radial_transform_factor(field.scales[axis], data_axis, self.k)
+    return True
+
+
+_FWD = {0: _az_forward, 1: _colat_forward, 2: _radius_forward}
+_BWD = {0: _az_backward, 1: _colat_backward, 2: _radius_backward}
+
+
+def md_forward(basis, field, axis, gdata, cdata):
+    """Fast MultidimensionalBasis.forward_transform for sphere/shell/ball bases. Returns False if not handled."""
+    if not ENABLED or field.dtype != np.float64 or gdata.dtype != np.float64 or getattr(field, 'adjoint', False):
+        return False
+    if type(basis).__name__ not in _SPH_TYPES:
+        return False
+    fn = _FWD.get(axis - field.dist.get_basis_axis(basis))
+    return bool(fn is not None and fn(basis, field, axis, gdata, cdata))
+
+
+def md_backward(basis, field, axis, cdata, gdata):
+    """Fast MultidimensionalBasis.backward_transform for sphere/shell/ball bases. Returns False if not handled."""
+    if not ENABLED or field.dtype != np.float64 or gdata.dtype != np.float64 or getattr(field, 'adjoint', False):
+        return False
+    if type(basis).__name__ not in _SPH_TYPES:
+        return False
+    fn = _BWD.get(axis - field.dist.get_basis_axis(basis))
+    return bool(fn is not None and fn(basis, field, axis, cdata, gdata))
+
+
+# ---------------------------------------------------------------------------------------------------------
+# Regularity recombination
+
+def _recomb_table(self, tensorsig, axis, gdata, ell_maps, transpose):
+    cache = self.__dict__.setdefault('_dfast_recomb', {})
+    key = (tensorsig, axis, gdata.shape, id(ell_maps), transpose)
+    hit = cache.get(key)
+    if hit is not None and hit[0] is ell_maps:
+        return hit[1]
+    rank = len(tensorsig)
+    tab = None
+    if axis == 2 and gdata.ndim == rank + 3:
+        ncomp = int(np.prod(gdata.shape[:rank]))
+        Nm, Nl, Nr = gdata.shape[rank:]
+        ell_list = tuple(mp[0] for mp in ell_maps)
+        Q = self.radial_recombinations(tensorsig, ell_list)
+        rows, qs, qoff, qid = [], [], 0, {}
+        ok = ncomp <= 64
+        for ell, m_ind, ell_ind in ell_maps:
+            mb, lb = _slice_bounds(m_ind, Nm), _slice_bounds(ell_ind, Nl)
+            Qe = Q[ell].toarray() if sparse.issparse(Q[ell]) else np.asarray(Q[ell])
+            if np.iscomplexobj(Qe):
+                if np.any(Qe.imag):
+                    ok = False; break
+                Qe = Qe.real
+            Qe = Qe.astype(np.float64)
+            if mb is None or lb is None or Qe.shape != (ncomp, ncomp):
+                ok = False; break
+            if mb[1] <= mb[0] or lb[1] <= lb[0]:
+                continue
+            if ell not in qid:
+                qid[ell] = qoff; qs.append(np.ascontiguousarray(Qe).reshape(-1)); qoff += ncomp * ncomp
+            rows.append((mb[0], mb[1], lb[0], lb[1], qid[ell]))
+        if ok:
+            tab = (ncomp, Nm * Nl * Nr, np.array(rows, dtype=np.int64).reshape(-1, 5),
+                   np.concatenate(qs) if qs else np.zeros(1), Nl, Nr)
+    cache[key] = (ell_maps, tab)
+    return tab
+
+
+_rtmp = [np.zeros(0)]
+
+
+def _recomb_tmp(n):
+    if _rtmp[0].size < n:
+        _rtmp[0] = np.zeros(n)
+    return _rtmp[0]
+
+
+def recombine(basis, tensorsig, axis, gdata, ell_maps, forward):
+    """Fast RegularityBasis.{forward,backward}_regularity_recombination. Returns False if not handled."""
+    if not ENABLED or len(tensorsig) == 0 or gdata.dtype != np.float64 or not gdata.flags.c_contiguous:
+        return False
+    tab = _recomb_table(basis, tensorsig, axis, gdata, ell_maps, forward)
+    if tab is None:
+        return False
+    ncomp, csize, rows, Q, Nl, Nr = tab
+    if rows.shape[0]:
+        _kern.recombine_ell(gdata.reshape(-1), ncomp, csize, rows, Q, Nl, Nr, forward, _recomb_tmp(ncomp * Nl * Nr))
     return True
