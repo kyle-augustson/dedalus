@@ -169,6 +169,33 @@ def fourier_unpack(const double[::1] temp, double[::1] cdata, int64_t npre, int6
 
 
 # ---------------------------------------------------------------------------------------------------------
+# Subproblem gather/scatter
+
+def gather_idx(list srcs, const int64_t[::1] fptr, const int64_t[::1] sidx, const int64_t[::1] didx, double[::1] dst):
+    """dst[didx[i]] = srcs[f][sidx[i]] for i in [fptr[f], fptr[f+1])."""
+    cdef Py_ssize_t f, nf = len(srcs)
+    cdef int64_t i
+    cdef double[::1] src
+    for f in range(nf):
+        src = srcs[f]
+        with nogil:
+            for i in range(fptr[f], fptr[f + 1]):
+                dst[didx[i]] = src[sidx[i]]
+
+
+def scatter_idx(list dsts, const int64_t[::1] fptr, const int64_t[::1] sidx, const int64_t[::1] didx, const double[::1] buf):
+    """dsts[f][sidx[i]] = buf[didx[i]] for i in [fptr[f], fptr[f+1])."""
+    cdef Py_ssize_t f, nf = len(dsts)
+    cdef int64_t i
+    cdef double[::1] dst
+    for f in range(nf):
+        dst = dsts[f]
+        with nogil:
+            for i in range(fptr[f], fptr[f + 1]):
+                dst[sidx[i]] = buf[didx[i]]
+
+
+# ---------------------------------------------------------------------------------------------------------
 # Grid-space products. Same operation order as Dedalus's numexpr strings
 # ("x*y - z*w" for each cross component; left-to-right sum for dot); compiled without FMA contraction.
 

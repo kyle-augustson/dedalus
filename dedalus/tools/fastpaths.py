@@ -3,7 +3,7 @@ Compiled fast paths for spherical problems.
 
 Each entry point below returns True when it has done the work, and False when the caller must run its own (original)
 code. The fast paths reproduce the original operations; differences are at round-off level (summation order), and the
-cross product is bitwise identical. They are used only for real (float64) data and
+cross product and subproblem gather/scatter are bitwise identical. They are used only for real (float64) data and
 never for adjoint fields or adjoint/JVP evaluations. Switch them off with [optimization] FAST_PATHS = False in
 dedalus.cfg, or at runtime with dedalus.tools.fastpaths.ENABLED = False.
 
@@ -18,6 +18,9 @@ dedalus.cfg, or at runtime with dedalus.tools.fastpaths.ENABLED = False.
                   Sphere/shell/ball transforms: azimuth FFT with the m permutation folded into the pack/unpack; colatitude
                   transforms with reusable workspaces; shell radial transforms with one DCT over all components.
   recombine       Regularity recombination: one pass over all ells.
+  gather / scatter
+                  Subproblem gather/scatter: one call per subproblem from flat index tables, instead of one np.copyto per
+                  (field, subsystem) view.
 """
 
 import numpy as np
@@ -610,4 +613,85 @@ def recombine(basis, tensorsig, axis, gdata, ell_maps, forward):
     ncomp, csize, rows, Q, Nl, Nr = tab
     if rows.shape[0]:
         _kern.recombine_ell(gdata.reshape(-1), ncomp, csize, rows, Q, Nl, Nr, forward, _recomb_tmp(ncomp * Nl * Nr))
+    return True
+
+
+# ---------------------------------------------------------------------------------------------------------
+# Subproblem gather / scatter
+
+def _flat_index(view, base):
+    """Flat element indices of `view` within the contiguous 1D-viewable array `base`, or None."""
+    isz = base.itemsize
+    off = view.__array_interface__['data'][0] - base.__array_interface__['data'][0]
+    if off % isz or any(st % isz for st in view.strides):
+        return None
+    idx = np.full(view.shape, off // isz, dtype=np.int64)
+    for ax, (n, st) in enumerate(zip(view.shape, view.strides)):
+        sh = [1] * view.ndim; sh[ax] = n
+        idx = idx + (np.arange(n, dtype=np.int64) * (st // isz)).reshape(sh)
+    idx = idx.ravel()
+    if idx.size and (idx.min() < 0 or idx.max() >= base.size):
+        return None
+    return idx
+
+
+def _gs_table(sp, fields, which):
+    cache = sp.__dict__.setdefault('_dfast_gs', {})
+    key = (which, fields)
+    hit = cache.get(key)
+    if hit is not None:
+        bufs = hit[0]
+        if all(f.buffer is b for f, b in zip(fields, bufs)):
+            return hit
+    buffer = sp._input_buffer if which == 'in' else sp._output_buffer
+    vlist = sp._input_views if which == 'in' else sp._output_views
+    tab = None
+    if (buffer.dtype == np.float64 and buffer.flags.c_contiguous and len(vlist) == len(fields)
+            and all(f.buffer.dtype == np.float64 and f.buffer.ndim == 1 and f.buffer.flags.c_contiguous for f in fields)):
+        flatbuf = buffer.reshape(-1)
+        S, D, fptr, ok = [], [], [0], True
+        for field, buffer_data in zip(fields, vlist):
+            n = 0
+            for buffer_view, field_slices in buffer_data:
+                field_view = field.data[field_slices]
+                if buffer_view.shape != field_view.shape:
+                    ok = False; break
+                d = _flat_index(buffer_view, flatbuf); s = _flat_index(field_view, field.buffer)
+                if d is None or s is None:
+                    ok = False; break
+                S.append(s); D.append(d); n += s.size
+            if not ok:
+                break
+            fptr.append(fptr[-1] + n)
+        if ok:
+            S = np.concatenate(S) if S else np.zeros(0, np.int64)
+            D = np.concatenate(D) if D else np.zeros(0, np.int64)
+            tab = (tuple(f.buffer for f in fields), np.array(fptr, dtype=np.int64), S, D, flatbuf)
+    if tab is None:
+        tab = (tuple(f.buffer for f in fields), None)
+    cache[key] = tab
+    return tab
+
+
+def gather(sp, fields, which):
+    """Copy field data into the subproblem buffer ('in' or 'out'). Returns False if not handled."""
+    if not ENABLED:
+        return False
+    tab = _gs_table(sp, tuple(fields), which)
+    if tab[1] is None:
+        return False
+    bufs, fptr, S, D, flatbuf = tab
+    _kern.gather_idx(list(bufs), fptr, S, D, flatbuf)
+    return True
+
+
+def scatter(sp, fields, which):
+    """Copy the subproblem buffer ('in' or 'out') back to field data. Returns False if not handled."""
+    if not ENABLED:
+        return False
+    tab = _gs_table(sp, tuple(fields), which)
+    if tab[1] is None:
+        return False
+    bufs, fptr, S, D, flatbuf = tab
+    _kern.scatter_idx(list(bufs), fptr, S, D, flatbuf)
     return True
