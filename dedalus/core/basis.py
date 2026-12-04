@@ -2496,20 +2496,21 @@ class AnnulusBasis(PolarBasis, metaclass=CachedClass):
         N0 = ncc_basis.n_size(0)
         # Pad for dealiasing with conversion
         Nmat = 3*((N0+1)//2) + ncc_basis.k
-        J = arg_basis.operator_matrix('Z', m, spintotal_arg, size=Nmat)
-        A, B = clenshaw.jacobi_recursion(Nmat, a_ncc, b_ncc, J)
-        f0 = dedalus_sphere.jacobi.polynomials(1, a_ncc, b_ncc, 1)[0] * sparse.identity(Nmat)
-        # Conversions to account for radial prefactors
-        prefactor = arg_basis.jacobi_conversion(m, dk=ncc_basis.k, size=Nmat)
+        # The annulus multiplication operator Z and the conversion do not depend on m or the spin: one cached stack of
+        # (prefactor @ phi_n(J))[:N, :N] serves every pencil
+        def build():
+            J = arg_basis.operator_matrix('Z', m, spintotal_arg, size=Nmat)
+            f0 = dedalus_sphere.jacobi.polynomials(1, a_ncc, b_ncc, 1)[0]
+            # Conversions to account for radial prefactors
+            prefactor = arg_basis.jacobi_conversion(m, dk=ncc_basis.k, size=Nmat)
+            return _NCCPolynomialStack(J, a_ncc, b_ncc, f0, prefactor, Nmat, Nmat, N, N)
+        stack = _ncc_stack(('annulus', ncc_basis, arg_basis, Nmat, N), build)
         if ncc_basis.dtype == np.float64:
-            coeffs_cos_filter = coeffs[0].ravel()[:N0]
-            coeffs_msin_filter = coeffs[1].ravel()[:N0]
-            matrix_cos = (prefactor @ clenshaw.matrix_clenshaw(coeffs_cos_filter, A, B, f0, cutoff=cutoff))[:N,:N]
-            matrix_msin = (prefactor @ clenshaw.matrix_clenshaw(coeffs_msin_filter, A, B, f0, cutoff=cutoff))[:N,:N]
+            matrix_cos = stack.matrix(coeffs[0].ravel()[:N0], cutoff, np.float64)
+            matrix_msin = stack.matrix(coeffs[1].ravel()[:N0], cutoff, np.float64)
             matrix = sparse.bmat([[matrix_cos, -matrix_msin], [matrix_msin, matrix_cos]], format='csr')
         elif ncc_basis.dtype == np.complex128:
-            coeffs_filter = coeffs.ravel()[:N0]
-            matrix = (prefactor @ clenshaw.matrix_clenshaw(coeffs_filter, A, B, f0, cutoff=cutoff))[:N,:N]
+            matrix = stack.matrix(coeffs.ravel()[:N0], cutoff, np.complex128)
         return matrix
 
 
@@ -2784,19 +2785,23 @@ class DiskBasis(PolarBasis, metaclass=CachedClass):
         N = ncc_basis.n_size(m)
         d = regtotal_ncc - abs(diff_regtotal)
         if (d >= 0) and (d % 2 == 0):
-            J = arg_basis.operator_matrix('Z', m, spintotal_arg)
-            A, B = clenshaw.jacobi_recursion(N, a_ncc, b_ncc, J)
-            # assuming that we're doing ball for now...
-            f0 = dedalus_sphere.zernike.polynomials(2, 1, a_ncc, b_ncc, 1)[0] * sparse.identity(N)
-            prefactor = arg_basis.radius_multiplication_matrix(m, spintotal_arg, diff_regtotal, d)
+            # sum_n c_n prefactor @ phi_n(J) from a cached stack (per m and regularity: reused across the NCC terms and
+            # fields of a pencil)
+            def build():
+                J = arg_basis.operator_matrix('Z', m, spintotal_arg)
+                # assuming that we're doing ball for now...
+                f0 = dedalus_sphere.zernike.polynomials(2, 1, a_ncc, b_ncc, 1)[0]
+                prefactor = arg_basis.radius_multiplication_matrix(m, spintotal_arg, diff_regtotal, d)
+                Nout = prefactor.shape[0]
+                return _NCCPolynomialStack(J, a_ncc, b_ncc, f0, prefactor, N, N, Nout, N)
+            stack = _ncc_stack(('disk', ncc_basis, arg_basis, m, spintotal_arg, diff_regtotal, d, a_ncc, b_ncc, N), build)
             if ncc_basis.dtype == np.float64:
                 coeffs_filter = coeffs.ravel()[:2*N]
-                matrix_cos = prefactor @ clenshaw.matrix_clenshaw(coeffs_filter[:N], A, B, f0, cutoff=cutoff)
-                matrix_msin = prefactor @ clenshaw.matrix_clenshaw(coeffs_filter[N:], A, B, f0, cutoff=cutoff)
+                matrix_cos = stack.matrix(coeffs_filter[:N], cutoff, np.float64)
+                matrix_msin = stack.matrix(coeffs_filter[N:], cutoff, np.float64)
                 matrix = sparse.bmat([[matrix_cos, -matrix_msin], [matrix_msin, matrix_cos]], format='csr')
             elif ncc_basis.dtype == np.complex128:
-                coeffs_filter = coeffs.ravel()[:N]
-                matrix = prefactor @ clenshaw.matrix_clenshaw(coeffs_filter, A, B, f0, cutoff=cutoff)
+                matrix = stack.matrix(coeffs.ravel()[:N], cutoff, np.complex128)
         else:
             if ncc_basis.dtype == np.float64:
                 matrix = sparse.csr_matrix((2*N, 2*N))
