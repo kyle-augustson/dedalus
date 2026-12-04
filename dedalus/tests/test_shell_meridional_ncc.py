@@ -52,8 +52,10 @@ def assert_close(A, B):
 
 @pytest.mark.parametrize('Nr', [8, 13])
 @pytest.mark.parametrize('k', [0, 1])
-def test_meridional_component_ncc_matrix(Nr, k):
+@pytest.mark.parametrize('threads', [1, 3])
+def test_meridional_component_ncc_matrix(Nr, k, threads, monkeypatch):
     coords, shell = build_shell(8, 6, Nr, k)
+    monkeypatch.setattr(basis, 'NCC_THREADS', threads)
     rng = np.random.default_rng(7)
     i0, i1 = 7, 5
     nterms = shell.n_size(0)
@@ -70,3 +72,5 @@ def test_meridional_component_ncc_matrix(Nr, k):
     new = basis.ShellRadialBasis._last_axis_component_ncc_matrix(None, shell, shell, shell, (vals, norms), (), (), (), (), (), (), cutoff=cutoff)
     ref = reference_meridional(shell, shell, vals, norms, cutoff)
     assert_close(new, ref)
+    new = sparse.csr_matrix(new)
+    assert new.has_sorted_indices
